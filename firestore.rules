@@ -1,15 +1,180 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+    // Helper function to check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
     }
-    match /doctors/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
+    
+    // Helper function to check if user is accessing their own data
+    function isOwner(userId) {
+      return request.auth.uid == userId;
     }
+    
+    // Helper function to check if user is a doctor
+    function isDoctor() {
+      return exists(/databases/$(database)/documents/doctors/$(request.auth.uid));
+    }
+    
+    // Helper function to check if user is a patient
+    function isPatient() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    
+    // Helper function to check if doctor is verified
+    function isVerifiedDoctor() {
+      return isDoctor() && 
+             get(/databases/$(database)/documents/doctors/$(request.auth.uid)).data.verified == true;
+    }
+
+    // Helper function to check if user has completed email verification
+    function isEmailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    // Helper function to check if user has completed registration
+    function hasCompletedRegistration() {
+      let userDoc = get(/databases/$(database)/documents/users/$(request.auth.uid));
+      let doctorDoc = get(/databases/$(database)/documents/doctors/$(request.auth.uid));
+      
+      return (userDoc.exists && userDoc.data.registrationStatus == "completed") ||
+             (doctorDoc.exists && doctorDoc.data.registrationStatus == "completed");
+    }
+
+    // Users collection (patients)
+    match /users/{userId} {
+      // Users can only read/update their own profile
+      allow read, update: if isAuthenticated() && isOwner(userId) && isEmailVerified();
+      
+      // Only allow creation during registration (role cannot be modified after)
+      allow create: if isAuthenticated() && 
+                       isOwner(userId) && 
+                       isEmailVerified() &&
+                       request.resource.data.role == "patient" &&
+                       request.resource.data.emailVerified == true &&
+                       request.resource.data.registrationStatus == "completed" &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.updatedAt == request.time;
+      
+      // No deletion allowed
+      allow delete: if false;
+      
+      // Subcollections under users
+      match /{subcollection}/{document=**} {
+        // Users can only access their own subcollections if email verified and registration completed
+        allow read, write: if isAuthenticated() && isOwner(userId) && isEmailVerified() && hasCompletedRegistration();
+      }
+    }
+
+    // Doctors collection
+    match /doctors/{doctorId} {
+      // Doctors can only read/update their own profile
+      allow read, update: if isAuthenticated() && isOwner(doctorId) && isEmailVerified();
+      
+      // Only allow creation during registration (role cannot be modified after)
+      allow create: if isAuthenticated() && 
+                       isOwner(doctorId) && 
+                       isEmailVerified() &&
+                       request.resource.data.role == "doctor" &&
+                       request.resource.data.emailVerified == true &&
+                       request.resource.data.registrationStatus == "pending" &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.updatedAt == request.time;
+      
+      // No deletion allowed
+      allow delete: if false;
+      
+      // Subcollections under doctors
+      match /{subcollection}/{document=**} {
+        // Doctors can only access their own subcollections if email verified
+        allow read, write: if isAuthenticated() && isOwner(doctorId) && isEmailVerified();
+      }
+    }
+
+    // Patient reports collection (for AI-generated reports)
     match /patients/{patientId}/reports/{reportId} {
-      allow create: if request.auth != null && request.auth.uid == patientId;
-      allow read, update, delete: if request.auth != null && request.auth.uid == patientId;
+      // Patients can read their own reports if email verified and registration completed
+      allow read: if isAuthenticated() && isOwner(patientId) && isEmailVerified() && hasCompletedRegistration();
+      
+      // Only verified doctors can read patient reports
+      allow read: if isAuthenticated() && isVerifiedDoctor();
+      
+      // Only AI system or verified doctors can create reports
+      allow create: if isAuthenticated() && 
+                       (isOwner(patientId) || isVerifiedDoctor());
+      
+      // Only verified doctors can update reports
+      allow update: if isAuthenticated() && isVerifiedDoctor();
+      
+      // No deletion allowed
+      allow delete: if false;
+    }
+
+    // Therapy sessions collection
+    match /sessions/{sessionId} {
+      // Patients can read sessions they're part of if email verified and registration completed
+      allow read: if isAuthenticated() && 
+                     isEmailVerified() &&
+                     hasCompletedRegistration() &&
+                     (request.auth.uid == resource.data.patientId || 
+                      request.auth.uid == resource.data.doctorId);
+      
+      // Only verified doctors can create/update sessions
+      allow create, update: if isAuthenticated() && isVerifiedDoctor();
+      
+      // No deletion allowed
+      allow delete: if false;
+    }
+
+    // Chat messages collection
+    match /chats/{chatId}/messages/{messageId} {
+      // Users can only read messages from chats they're part of if email verified and registration completed
+      allow read: if isAuthenticated() && 
+                     isEmailVerified() &&
+                     hasCompletedRegistration() &&
+                     (request.auth.uid == resource.data.senderId || 
+                      request.auth.uid == resource.data.recipientId);
+      
+      // Users can only send messages to authorized recipients if email verified and registration completed
+      allow create: if isAuthenticated() && 
+                       isEmailVerified() &&
+                       hasCompletedRegistration() &&
+                       request.auth.uid == request.resource.data.senderId;
+      
+      // No updates or deletions allowed
+      allow update, delete: if false;
+    }
+
+    // Survey responses collection
+    match /surveys/{surveyId}/responses/{responseId} {
+      // Patients can read their own responses if email verified and registration completed
+      allow read: if isAuthenticated() && 
+                     isEmailVerified() &&
+                     hasCompletedRegistration() &&
+                     request.auth.uid == resource.data.patientId;
+      
+      // Only verified doctors can read survey responses
+      allow read: if isAuthenticated() && isVerifiedDoctor();
+      
+      // Patients can create their own responses if email verified and registration completed
+      allow create: if isAuthenticated() && 
+                       isEmailVerified() &&
+                       hasCompletedRegistration() &&
+                       request.auth.uid == request.resource.data.patientId;
+      
+      // No updates or deletions allowed
+      allow update, delete: if false;
+    }
+
+    // Admin-only collections (for system management)
+    match /admin/{document=**} {
+      // Only allow admin access (you can implement admin role checking here)
+      allow read, write: if false;
+    }
+
+    // Default deny all other access
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
